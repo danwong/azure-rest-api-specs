@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { CheckConclusion, CheckStatus, CommitStatusState } from "../../shared/src/github.ts";
 import { fullGitSha } from "../../shared/test/examples.ts";
 import {
-  getUnverifiedOverrideContexts,
   MONITORED_STATUS_CHECKS,
   selectChecksForEvent,
   setStatusImpl,
@@ -675,20 +674,7 @@ describe("syncMonitoredStatusesImpl", () => {
       },
     });
 
-    const unverified = getUnverifiedOverrideContexts(
-      Object.assign(createMockContext(), {
-        eventName: "workflow_run",
-        payload: {
-          action: "completed",
-          workflow_run: {
-            name: "TypeSpec Suppressions - Analyze Code",
-            conclusion: CheckConclusion.FAILURE,
-          },
-        },
-      }),
-      { suppressionsJobResult: "success", suppressionsApprovalVerified: "false" },
-    );
-    expect([...unverified]).toEqual(["TypeSpec Suppressions"]);
+    const unverified = new Set(["TypeSpec Suppressions"]);
 
     const result = await syncMonitoredStatusesImpl({
       owner: "test-owner",
@@ -720,7 +706,48 @@ describe("syncMonitoredStatusesImpl", () => {
     });
   });
 
-  it("syncs statuses on open PR and non-skipped workflow_run events, but skips workflow_dispatch", () => {
+  it("reuses pre-fetched PR labels, workflow runs, and cached artifacts without extra API calls", async () => {
+    const core = createMockCore();
+    const github = createMockGithub();
+    const listRunArtifacts = () => Promise.resolve([{ name: "job-summary" }]);
+
+    await syncMonitoredStatusesImpl({
+      owner: "test-owner",
+      repo: "test-repo",
+      head_sha: fullGitSha,
+      issue_number: 123,
+      target_url: "https://test.com/current-run",
+      github,
+      core,
+      checks: MONITORED_STATUS_CHECKS.filter((c) => c.requiredStatusName === "Swagger Avocado"),
+      prLabels: [],
+      workflowRuns: [
+        {
+          id: 555,
+          name: "Swagger Avocado - Analyze Code",
+          status: CheckStatus.COMPLETED,
+          conclusion: CheckConclusion.FAILURE,
+          updated_at: "2026-01-01",
+          html_url: "https://test.com/actions/runs/555",
+        },
+      ] as unknown as Parameters<typeof syncMonitoredStatusesImpl>[0]["workflowRuns"],
+      listRunArtifacts,
+    });
+
+    expect(github.rest.issues.listLabelsOnIssue).not.toHaveBeenCalled();
+    expect(github.rest.actions.listWorkflowRunsForRepo).not.toHaveBeenCalled();
+    expect(github.rest.actions.listWorkflowRunArtifacts).not.toHaveBeenCalled();
+    expect(github.rest.repos.createCommitStatus).toHaveBeenCalledExactlyOnceWith({
+      owner: "test-owner",
+      repo: "test-repo",
+      sha: fullGitSha,
+      state: CommitStatusState.FAILURE,
+      context: "Swagger Avocado",
+      target_url: "https://test.com/actions/runs/555",
+    });
+  });
+
+  it("syncs statuses on open PR, non-skipped workflow_run, and workflow_dispatch backfill events", () => {
     expect(
       shouldSyncStatusesForEvent(
         Object.assign(createMockContext(), {
@@ -728,7 +755,7 @@ describe("syncMonitoredStatusesImpl", () => {
           payload: {},
         }),
       ),
-    ).toBe(false);
+    ).toBe(true);
     expect(
       shouldSyncStatusesForEvent(
         Object.assign(createMockContext(), {

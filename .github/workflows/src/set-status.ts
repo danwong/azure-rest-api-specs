@@ -88,10 +88,7 @@ export const MONITORED_STATUS_CHECKS: readonly MonitoredStatusCheck[] = [
 ];
 
 /** Commit statuses whose updates require re-evaluating ARM Universal Auto SignOff. */
-const ARM_SIGNOFF_STATUS_CONTEXTS = new Set(["Swagger Avocado", "Swagger LintDiff"]);
-
-const TYPESPEC_SUPPRESSIONS_STATUS_CONTEXT = "TypeSpec Suppressions";
-const TYPESPEC_SUPPRESSIONS_WORKFLOW_NAME = "TypeSpec Suppressions - Analyze Code";
+export const ARM_SIGNOFF_STATUS_CONTEXTS = new Set(["Swagger Avocado", "Swagger LintDiff"]);
 
 const PR_FULL_SYNC_ACTIONS = new Set(["opened", "synchronize", "reopened"]);
 
@@ -110,6 +107,10 @@ function matchesMonitoredWorkflow(
 export function shouldSyncStatusesForEvent(
   context: Pick<Context, "eventName" | "payload">,
 ): boolean {
+  if (context.eventName === "workflow_dispatch") {
+    return true;
+  }
+
   if (context.eventName === "workflow_run") {
     const workflowRun = (context.payload as WebhookEvent<"workflow-run">).workflow_run;
     return Boolean(workflowRun && workflowRun.conclusion !== CheckConclusion.SKIPPED);
@@ -162,32 +163,12 @@ export function selectChecksForEvent(
   return [];
 }
 
-/**
- * Returns status contexts whose override labels must not be honored because the upstream
- * approval-invalidation step did not verify them for this analysis run.
- */
-export function getUnverifiedOverrideContexts(
-  context: Pick<Context, "eventName" | "payload">,
-  env: { suppressionsJobResult?: string; suppressionsApprovalVerified?: string },
-): Set<string> {
-  const unverified = new Set<string>();
-  if (context.eventName === "workflow_run") {
-    const workflowRun = (context.payload as WebhookEvent<"workflow-run">).workflow_run;
-    if (
-      matchesMonitoredWorkflow(workflowRun?.name, TYPESPEC_SUPPRESSIONS_WORKFLOW_NAME) &&
-      (env.suppressionsJobResult !== "success" || env.suppressionsApprovalVerified !== "true")
-    ) {
-      unverified.add(TYPESPEC_SUPPRESSIONS_STATUS_CONTEXT);
-    }
-  }
-  return unverified;
-}
-
 /* v8 ignore start */
 
 /**
- * Entry point called from Summarize Checks before dependency installation so required check
- * statuses update quickly with zero npm runtime dependencies.
+ * Standalone entry point for updating monitored check statuses with zero npm runtime dependencies.
+ * Summarize Checks invokes `syncMonitoredStatusesImpl` directly so PR labels, workflow runs, and
+ * artifact inventories are shared with PR feedback reconciliation and summary generation.
  */
 export async function syncMonitoredStatuses({
   github,
@@ -217,16 +198,6 @@ export async function syncMonitoredStatuses({
     `https://github.com/${context.repo.owner}/${context.repo.repo}` +
     `/actions/runs/${context.runId}`;
 
-  const unverifiedOverrideContexts = getUnverifiedOverrideContexts(context, {
-    suppressionsJobResult: process.env.SUPPRESSIONS_JOB_RESULT,
-    suppressionsApprovalVerified: process.env.SUPPRESSIONS_APPROVAL_VERIFIED,
-  });
-  if (unverifiedOverrideContexts.size > 0) {
-    core.warning(
-      `Failing closed on unverified override labels for: ${[...unverifiedOverrideContexts].join(", ")}`,
-    );
-  }
-
   const eventTargetsArmSignoff = selectChecksForEvent(context).some((check) =>
     ARM_SIGNOFF_STATUS_CONTEXTS.has(check.requiredStatusName),
   );
@@ -241,7 +212,6 @@ export async function syncMonitoredStatuses({
     core,
     checks: MONITORED_STATUS_CHECKS,
     eventTargetsArmSignoff,
-    unverifiedOverrideContexts,
   });
 
   core.setOutput("arm_signoff_recheck_needed", String(result.armSignoffRecheckNeeded));
@@ -314,6 +284,7 @@ async function resolveDesiredStatus({
   existing,
   skipUnchanged,
   ignoreOverrides,
+  listRunArtifacts,
 }: {
   owner: string;
   repo: string;
@@ -327,6 +298,7 @@ async function resolveDesiredStatus({
   existing?: LatestCommitStatus;
   skipUnchanged: boolean;
   ignoreOverrides: boolean;
+  listRunArtifacts?: (runId: number) => Promise<ReadonlyArray<{ name: string }>>;
 }): Promise<DesiredCommitStatus> {
   const { monitoredWorkflowName, overridingLabels } = check;
   let target_url = defaultTargetUrl;
@@ -376,21 +348,24 @@ async function resolveDesiredStatus({
         const jobSummaryArtifactName = "job-summary";
 
         // Check if run has a custom job summary
-        core.info(
-          `listWorkflowRunArtifacts(${owner}, ${repo}, ${run.id}, ${jobSummaryArtifactName})`,
-        );
-        const jobSummaryArtifacts = await github.paginate(
-          github.rest.actions.listWorkflowRunArtifacts,
-          {
-            owner: owner,
-            repo: repo,
-            run_id: run.id,
-            name: jobSummaryArtifactName,
-            per_page: PER_PAGE_MAX,
-          },
-        );
-
-        const hasJobSummary = jobSummaryArtifacts.length > 0;
+        const hasJobSummary = listRunArtifacts
+          ? (await listRunArtifacts(run.id)).some(
+              (artifact) => artifact.name === jobSummaryArtifactName,
+            )
+          : (
+              await (async () => {
+                core.info(
+                  `listWorkflowRunArtifacts(${owner}, ${repo}, ${run.id}, ${jobSummaryArtifactName})`,
+                );
+                return await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+                  owner: owner,
+                  repo: repo,
+                  run_id: run.id,
+                  name: jobSummaryArtifactName,
+                  per_page: PER_PAGE_MAX,
+                });
+              })()
+            ).length > 0;
         core.info(`hasJobSummary: ${hasJobSummary}`);
 
         if (!hasJobSummary) {
@@ -480,6 +455,9 @@ export async function syncMonitoredStatusesImpl({
   skipUnchanged = true,
   eventTargetsArmSignoff = false,
   unverifiedOverrideContexts,
+  prLabels: prefetchedLabels,
+  workflowRuns: prefetchedWorkflowRuns,
+  listRunArtifacts,
 }: {
   owner: string;
   repo: string;
@@ -492,6 +470,9 @@ export async function syncMonitoredStatusesImpl({
   skipUnchanged?: boolean;
   eventTargetsArmSignoff?: boolean;
   unverifiedOverrideContexts?: ReadonlySet<string>;
+  prLabels?: readonly string[];
+  workflowRuns?: WorkflowRuns;
+  listRunArtifacts?: (runId: number) => Promise<ReadonlyArray<{ name: string }>>;
 }): Promise<{ changedContexts: string[]; armSignoffRecheckNeeded: boolean }> {
   if (!isFullGitSha(head_sha)) {
     throw new Error(`head_sha is not a valid full git SHA: '${head_sha}'`);
@@ -507,24 +488,29 @@ export async function syncMonitoredStatusesImpl({
     return { changedContexts: [], armSignoffRecheckNeeded: eventTargetsArmSignoff };
   }
 
-  const [labels, workflowRuns, latestStatuses] = await Promise.all([
-    github.paginate(github.rest.issues.listLabelsOnIssue, {
-      owner: owner,
-      repo: repo,
-      issue_number: issue_number,
-      per_page: PER_PAGE_MAX,
-    }),
-    github.paginate(github.rest.actions.listWorkflowRunsForRepo, {
-      owner,
-      repo,
-      event: "pull_request",
-      head_sha,
-      per_page: PER_PAGE_MAX,
-    }),
+  const [prLabels, workflowRuns, latestStatuses] = await Promise.all([
+    prefetchedLabels
+      ? Promise.resolve(prefetchedLabels)
+      : github
+          .paginate(github.rest.issues.listLabelsOnIssue, {
+            owner: owner,
+            repo: repo,
+            issue_number: issue_number,
+            per_page: PER_PAGE_MAX,
+          })
+          .then((labels) => labels.map((label) => label.name)),
+    prefetchedWorkflowRuns
+      ? Promise.resolve(prefetchedWorkflowRuns)
+      : github.paginate(github.rest.actions.listWorkflowRunsForRepo, {
+          owner,
+          repo,
+          event: "pull_request",
+          head_sha,
+          per_page: PER_PAGE_MAX,
+        }),
     skipUnchanged ? getLatestCommitStatuses(github, owner, repo, head_sha) : Promise.resolve([]),
   ]);
 
-  const prLabels = labels.map((label) => label.name);
   core.info(`Labels: ${inspect(prLabels)}`);
 
   core.info("Workflow Runs:");
@@ -550,6 +536,7 @@ export async function syncMonitoredStatusesImpl({
       existing,
       skipUnchanged,
       ignoreOverrides: Boolean(unverifiedOverrideContexts?.has(check.requiredStatusName)),
+      listRunArtifacts,
     });
 
     if (skipUnchanged && isStatusUnchanged(existing, desired)) {
